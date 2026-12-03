@@ -1,0 +1,56 @@
+# PymIA: isolated sandbox, not public production. Based on upstream compose v2.12.2.
+# Run with --env-file deploy/pymia/.env.pilot -f deploy/pymia/compose.pilot.yml
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?required}
+      POSTGRES_DB: vocero
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d vocero"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+  app:
+    image: ghcr.io/kevinrivm/vocero-crm:2.12.2
+    restart: unless-stopped
+    environment:
+      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:3000}
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:?required}@postgres:5432/vocero
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?required}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?required}
+      META_WEBHOOK_VERIFY_TOKEN: ${META_WEBHOOK_VERIFY_TOKEN:?required}
+      META_APP_SECRET: ${META_APP_SECRET:?required}
+      BOT_API_KEY: ${BOT_API_KEY:?required}
+      AGENDA: "on"
+      BRAIN_HEALTH_URL: http://nea:8000/health
+      BRAIN_DISPATCH_URL: http://nea:8000/vocero/dispatch
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - app_data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+  nea:
+    image: ghcr.io/kevinrivm/nea-agent:2.0.2
+    restart: unless-stopped
+    environment:
+      CRM_BASE_URL: http://app:3000
+      CRM_BOT_API_KEY: ${BOT_API_KEY:?required}
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:?required}@postgres:5432/vocero
+      DATABASE_SCHEMA: nea
+      AGENT_TIMEZONE: America/Argentina/Buenos_Aires
+      ALLOWED_WA_IDS: ${ALLOWED_WA_IDS:?required - sandbox allowlist}
+      VOCERO_MODE: ""
+      CAPTURE_PAYLOADS: "false"
+    depends_on:
+      postgres:
+        condition: service_healthy
+volumes:
+  pg_data:
+  app_data:
