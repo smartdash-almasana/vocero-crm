@@ -9,8 +9,17 @@ import type { FichaDto, FichaValue } from "./types";
  * que la busca por su nombre exacto.
  */
 
+const LABELS_ES: Record<string, string> = {
+  descripcion_empresa: "Descripción de la empresa",
+  proximo_seguimiento: "Próximo seguimiento",
+  proxima_accion: "Próxima acción",
+  pais: "País",
+};
+
 /** `dolor_principal` → `Dolor principal`. No modifica el dato, solo cómo se ve. */
 export function fichaLabel(key: string): string {
+  const custom = LABELS_ES[key];
+  if (custom) return custom;
   const palabras = key
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
     .replace(/[_-]+/g, " ")

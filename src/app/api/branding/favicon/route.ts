@@ -1,5 +1,8 @@
+import { readFile } from "node:fs/promises";
+import path from "node:path";
 import { readMediaFile } from "@/server/whatsapp/media";
 import { getBrandingContext } from "@/server/branding";
+import { isVoceroName } from "@/lib/brand";
 import { DEFAULT_BRANDING } from "@/lib/branding";
 import { FAVICON_ASSET, generatedFaviconSvg } from "@/lib/favicon";
 
@@ -48,6 +51,18 @@ export async function GET(req: Request) {
       // El archivo se perdió (volumen sin montar, restauración a medias). Se
       // cae al generado en vez de dejar la pestaña sin icono: un 404 aquí se
       // ve como si la instancia estuviera rota.
+    }
+  }
+
+  if (!branding.favicon && isVoceroName(branding.name)) {
+    try {
+      const iconPath = path.join(process.cwd(), "public", "brand", "recept-pymia-icon.png");
+      const buf = await readFile(iconPath);
+      return new Response(new Uint8Array(buf), {
+        headers: cabeceras("image/png", cacheable),
+      });
+    } catch {
+      // Fallback al SVG generado si faltara el PNG
     }
   }
 

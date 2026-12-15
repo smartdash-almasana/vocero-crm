@@ -13,12 +13,14 @@ import {
   type DragEndEvent,
   type DragStartEvent,
 } from "@dnd-kit/core";
-import { MessageSquareText, Settings2, Trophy, XCircle } from "lucide-react";
-import type { LossReason, PriorityValue, StageDto } from "@/lib/types";
+import { MessageSquareText, Search, Settings2, Trophy, XCircle } from "lucide-react";
+import type { CommercialFacets } from "@/lib/commercial-filters";
+import type { FichaDto, LossReason, PriorityValue, StageDto } from "@/lib/types";
 import { formatMoneyCents, sumable } from "@/lib/money";
 import { cn } from "@/lib/utils";
 import { ContactAvatar } from "@/components/avatar";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { formatTime } from "@/components/inbox/helpers";
 import { StageManager } from "./stage-manager";
 import { LossReasonDialog } from "./loss-reason-dialog";
@@ -26,12 +28,25 @@ import { AmountDialog } from "./amount-dialog";
 import { PriorityBadge } from "./priority-picker";
 import { LeadDrawer } from "./lead-drawer";
 
+const COLUMN_PAGE_SIZE = 25;
+const EMPTY_FACETS: CommercialFacets = {
+  paises: [],
+  zonas: [],
+  rubros: [],
+  responsables: [],
+};
+
+function boardFichaText(ficha: FichaDto | undefined, key: string): string {
+  const val = ficha?.[key];
+  return typeof val === "string" ? val.trim() : "";
+}
+
 export type BoardLead = {
   id: string;
   stageId: string;
   position: number;
   lastActivityAt: string | null;
-  contact: { id: string; name: string; phone: string | null };
+  contact: { id: string; name: string; phone: string | null; ficha?: FichaDto };
   conversationId: string | null;
   amountCents: number | null;
   currency: string | null;
@@ -42,6 +57,15 @@ export function PipelineClient() {
   const [stages, setStages] = useState<StageDto[]>([]);
   const [currency, setCurrency] = useState("MXN");
   const [leads, setLeads] = useState<BoardLead[]>([]);
+  const [total, setTotal] = useState(0);
+  const [facets, setFacets] = useState<CommercialFacets>(EMPTY_FACETS);
+  const [query, setQuery] = useState("");
+  const [priority, setPriority] = useState("all");
+  const [pais, setPais] = useState("all");
+  const [zona, setZona] = useState("all");
+  const [rubro, setRubro] = useState("all");
+  const [responsable, setResponsable] = useState("all");
+  const [seguimiento, setSeguimiento] = useState("all");
   const [activeLead, setActiveLead] = useState<BoardLead | null>(null);
   const [managing, setManaging] = useState(false);
   /** Arrastre hacia una etapa perdida, esperando el motivo. */
@@ -64,21 +88,56 @@ export function PipelineClient() {
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } })
   );
 
+  const hasActiveFilters =
+    query.trim() !== "" ||
+    priority !== "all" ||
+    pais !== "all" ||
+    zona !== "all" ||
+    rubro !== "all" ||
+    responsable !== "all" ||
+    seguimiento !== "all";
+
+  function clearFilters() {
+    setQuery("");
+    setPriority("all");
+    setPais("all");
+    setZona("all");
+    setRubro("all");
+    setResponsable("all");
+    setSeguimiento("all");
+  }
+
   const refetch = useCallback(async () => {
-    const res = await fetch("/api/pipeline/board").catch(() => null);
+    const params = new URLSearchParams();
+    if (query.trim()) params.set("q", query.trim());
+    if (priority !== "all") params.set("priority", priority);
+    if (pais !== "all") params.set("pais", pais);
+    if (zona !== "all") params.set("zona", zona);
+    if (rubro !== "all") params.set("rubro", rubro);
+    if (responsable !== "all") params.set("responsable", responsable);
+    if (seguimiento !== "all") params.set("seguimiento", seguimiento);
+    const qs = params.toString();
+    const res = await fetch(qs ? `/api/pipeline/board?${qs}` : "/api/pipeline/board").catch(
+      () => null
+    );
     if (!res?.ok) return;
     const data = (await res.json()) as {
       stages: StageDto[];
       leads: BoardLead[];
       currency?: string;
+      total?: number;
+      facets?: CommercialFacets;
     };
     if (data.currency) setCurrency(data.currency);
     setStages(data.stages);
     setLeads(data.leads);
-  }, []);
+    setTotal(data.total ?? data.leads.length);
+    if (data.facets) setFacets(data.facets);
+  }, [query, priority, pais, zona, rubro, responsable, seguimiento]);
 
   useEffect(() => {
-    void refetch();
+    const t = setTimeout(() => void refetch(), 200);
+    return () => clearTimeout(t);
   }, [refetch]);
 
   function onDragStart(event: DragStartEvent) {
@@ -172,11 +231,111 @@ export function PipelineClient() {
 
   return (
     <div className="flex h-full flex-col">
-      <header className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3 sm:px-6 sm:py-4">
-        <h2 className="text-[17px] font-bold tracking-tight">Pipeline</h2>
-        <Button variant="outline" size="sm" onClick={() => setManaging(true)}>
-          <Settings2 className="h-4 w-4" /> Gestionar etapas
-        </Button>
+      <header className="space-y-2.5 border-b px-4 py-3 sm:px-6 sm:py-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <h2 className="text-[17px] font-bold tracking-tight">Pipeline</h2>
+            <span className="rounded-full border px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+              {total}
+            </span>
+          </div>
+          <Button variant="outline" size="sm" onClick={() => setManaging(true)}>
+            <Settings2 className="h-4 w-4" /> Gestionar etapas
+          </Button>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative w-full sm:w-auto">
+            <Search className="absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground" />
+            <Input
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Buscar contacto, empresa o teléfono…"
+              aria-label="Buscar en pipeline"
+              className="h-8 w-full pl-8 text-xs sm:w-56"
+            />
+          </div>
+          <select
+            value={priority}
+            onChange={(e) => setPriority(e.target.value)}
+            aria-label="Filtrar pipeline por prioridad"
+            className="h-8 rounded-md border border-input bg-card px-2 text-xs"
+          >
+            <option value="all">Toda prioridad</option>
+            <option value="alta">Alta</option>
+            <option value="media">Media</option>
+            <option value="baja">Baja</option>
+            <option value="sin_prioridad">Sin prioridad</option>
+          </select>
+          <select
+            value={pais}
+            onChange={(e) => setPais(e.target.value)}
+            aria-label="Filtrar pipeline por país"
+            className="h-8 rounded-md border border-input bg-card px-2 text-xs"
+          >
+            <option value="all">Todo país</option>
+            {facets.paises.map((p) => (
+              <option key={p} value={p}>
+                {p}
+              </option>
+            ))}
+          </select>
+          <select
+            value={zona}
+            onChange={(e) => setZona(e.target.value)}
+            aria-label="Filtrar pipeline por zona"
+            className="h-8 rounded-md border border-input bg-card px-2 text-xs"
+          >
+            <option value="all">Toda zona</option>
+            {facets.zonas.map((z) => (
+              <option key={z} value={z}>
+                {z}
+              </option>
+            ))}
+          </select>
+          <select
+            value={rubro}
+            onChange={(e) => setRubro(e.target.value)}
+            aria-label="Filtrar pipeline por rubro"
+            className="h-8 rounded-md border border-input bg-card px-2 text-xs"
+          >
+            <option value="all">Todo rubro</option>
+            {facets.rubros.map((r) => (
+              <option key={r} value={r}>
+                {r}
+              </option>
+            ))}
+          </select>
+          <select
+            value={responsable}
+            onChange={(e) => setResponsable(e.target.value)}
+            aria-label="Filtrar pipeline por responsable"
+            className="h-8 rounded-md border border-input bg-card px-2 text-xs"
+          >
+            <option value="all">Todo responsable</option>
+            {facets.responsables.map((resp) => (
+              <option key={resp} value={resp}>
+                {resp}
+              </option>
+            ))}
+          </select>
+          <select
+            value={seguimiento}
+            onChange={(e) => setSeguimiento(e.target.value)}
+            aria-label="Filtrar pipeline por seguimiento"
+            className="h-8 rounded-md border border-input bg-card px-2 text-xs"
+          >
+            <option value="all">Todo seguimiento</option>
+            <option value="vencidos">Seguimiento vencido</option>
+            <option value="hoy">Seguimiento hoy</option>
+            <option value="proximos_7">Próximos 7 días</option>
+            <option value="sin_fecha">Sin fecha</option>
+          </select>
+          {hasActiveFilters && (
+            <Button size="sm" variant="ghost" onClick={clearFilters}>
+              Limpiar
+            </Button>
+          )}
+        </div>
       </header>
 
       {/* El tablero se arrastra en horizontal; en el teléfono cada columna
@@ -303,6 +462,10 @@ function StageColumn({
   onOpen: (lead: BoardLead) => void;
 }) {
   const { setNodeRef, isOver } = useDroppable({ id: stage.id });
+  const [visibleCount, setVisibleCount] = useState(COLUMN_PAGE_SIZE);
+  const visibleLeads = leads.slice(0, visibleCount);
+  const remaining = leads.length - visibleLeads.length;
+
   return (
     <div
       ref={setNodeRef}
@@ -324,7 +487,7 @@ function StageColumn({
         </span>
       </div>
       <div className="flex-1 space-y-2 overflow-y-auto p-2">
-        {leads.map((lead) => (
+        {visibleLeads.map((lead) => (
           <DraggableLead
             key={lead.id}
             lead={lead}
@@ -333,6 +496,15 @@ function StageColumn({
             onOpen={onOpen}
           />
         ))}
+        {remaining > 0 && (
+          <button
+            type="button"
+            onClick={() => setVisibleCount((prev) => prev + COLUMN_PAGE_SIZE)}
+            className="w-full rounded-md border border-dashed py-1.5 text-center text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground"
+          >
+            Mostrar más ({remaining} restantes)
+          </button>
+        )}
       </div>
       <StageFooter leads={leads} currency={currency} />
     </div>
@@ -454,6 +626,32 @@ function LeadCard({
           </Link>
         )}
       </div>
+      {(boardFichaText(lead.contact.ficha, "empresa") ||
+        boardFichaText(lead.contact.ficha, "pais") ||
+        boardFichaText(lead.contact.ficha, "rubro") ||
+        boardFichaText(lead.contact.ficha, "responsable") ||
+        boardFichaText(lead.contact.ficha, "proximo_seguimiento")) && (
+        <p className="mt-1.5 truncate text-[11px] text-text-3">
+          {[
+            boardFichaText(lead.contact.ficha, "empresa"),
+            [
+              boardFichaText(lead.contact.ficha, "pais"),
+              boardFichaText(lead.contact.ficha, "zona"),
+            ]
+              .filter(Boolean)
+              .join("/"),
+            boardFichaText(lead.contact.ficha, "rubro"),
+            boardFichaText(lead.contact.ficha, "responsable")
+              ? `Resp: ${boardFichaText(lead.contact.ficha, "responsable")}`
+              : "",
+            boardFichaText(lead.contact.ficha, "proximo_seguimiento")
+              ? `Seg: ${boardFichaText(lead.contact.ficha, "proximo_seguimiento")}`
+              : "",
+          ]
+            .filter(Boolean)
+            .join(" · ")}
+        </p>
+      )}
       {!overlay && onEditAmount && (
         <button
           // `stopPropagation` en pointerdown: sin esto, tocar el monto empieza

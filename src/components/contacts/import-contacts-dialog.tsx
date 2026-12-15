@@ -1,17 +1,25 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   PROBLEM_LABELS,
-  readImportFile,
+  readCommercialImportFile,
   type ImportProblem,
   type ImportRow,
 } from "@/lib/contact-import";
+import type { StageDto } from "@/lib/types";
 import { formatPhone } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 
 type Preview = { valid: ImportRow[]; problems: ImportProblem[]; total: number };
-type Result = { created: number; existing: number; paused: number };
+type Result = {
+  created: number;
+  updated: number;
+  existing: number;
+  paused: number;
+  leadsCreated: number;
+  skipped: ImportProblem[];
+};
 
 /**
  * Importar una lista que ya existe en otro lado (clientes, miembros de una
@@ -28,10 +36,25 @@ export function ImportContactsDialog({
 }) {
   const [fileName, setFileName] = useState("");
   const [preview, setPreview] = useState<Preview | null>(null);
-  const [aiPaused, setAiPaused] = useState(false);
+  const [aiPaused, setAiPaused] = useState(true);
+  const [createLeads, setCreateLeads] = useState(false);
+  const [updateExisting, setUpdateExisting] = useState(false);
+  const [stages, setStages] = useState<StageDto[]>([]);
+  const [defaultStageId, setDefaultStageId] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [result, setResult] = useState<Result | null>(null);
+
+  useEffect(() => {
+    void (async () => {
+      const res = await fetch("/api/pipeline/stages").catch(() => null);
+      if (!res?.ok) return;
+      const data = (await res.json()) as { stages: StageDto[] };
+      setStages(data.stages);
+      const firstOpen = data.stages.find((s) => s.kind === "open") ?? data.stages[0];
+      if (firstOpen) setDefaultStageId(firstOpen.id);
+    })();
+  }, []);
 
   async function leer(file: File | undefined) {
     setError(null);
@@ -39,7 +62,9 @@ export function ImportContactsDialog({
     setResult(null);
     if (!file) return;
     setFileName(file.name);
-    const read = readImportFile(await file.text());
+    const read = readCommercialImportFile(await file.text(), {
+      validStages: stages.length > 0 ? stages.map((s) => s.name) : undefined,
+    });
     if (!read.ok) {
       setError(read.error);
       return;
@@ -54,7 +79,13 @@ export function ImportContactsDialog({
     const res = await fetch("/api/contacts/import", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ contacts: preview.valid, aiPaused }),
+      body: JSON.stringify({
+        contacts: preview.valid,
+        aiPaused,
+        createLeads,
+        updateExisting,
+        ...(createLeads && defaultStageId ? { defaultStageId } : {}),
+      }),
     }).catch(() => null);
     setSaving(false);
     const data = (await res?.json().catch(() => null)) as
@@ -64,7 +95,14 @@ export function ImportContactsDialog({
       setError(data?.error?.message ?? "No se pudo importar. Revisa tu conexión.");
       return;
     }
-    setResult({ created: data.created, existing: data.existing, paused: data.paused });
+    setResult({
+      created: data.created,
+      updated: data.updated ?? 0,
+      existing: data.existing,
+      paused: data.paused,
+      leadsCreated: data.leadsCreated ?? 0,
+      skipped: data.skipped ?? [],
+    });
     onImported();
   }
 
@@ -81,22 +119,42 @@ export function ImportContactsDialog({
       >
         <h3 className="mb-1 font-semibold">Importar contactos</h3>
         <p className="mb-4 text-xs text-text-3">
-          Un archivo CSV con una columna <strong>nombre</strong> y una{" "}
-          <strong>telefono</strong> en el primer renglón. El teléfono va con
-          código de país (52 para México). A quien ya exista no se le duplica ni
-          se le cambia el nombre.
+          Archivo CSV con <strong>nombre</strong> y <strong>telefono</strong>{" "}
+          (con código de país). Opcionalmente: empresa, país, zona, rubro,
+          prioridad, responsable, etapa, próximo seguimiento, próxima acción y
+          notas. A quien ya exista no se le duplica ni se sobrescriben sus datos.
         </p>
 
         {result ? (
-          <div className="space-y-1 rounded-md border border-success-soft bg-success-tint px-3 py-2.5 text-[13px] text-success-text">
+          <div className="space-y-1.5 rounded-md border border-success-soft bg-success-tint px-3 py-2.5 text-[13px] text-success-text">
             <p>
               <strong>{result.created}</strong>{" "}
-              {result.created === 1 ? "contacto nuevo" : "contactos nuevos"}
+              {result.created === 1 ? "aceptado (nuevo)" : "aceptados (nuevos)"}
+              {result.updated > 0 && (
+                <>
+                  {" "}
+                  · <strong>{result.updated}</strong>{" "}
+                  {result.updated === 1
+                    ? "ficha actualizada"
+                    : "fichas actualizadas"}
+                </>
+              )}
               {result.existing > 0 && (
                 <>
                   {" "}
-                  · <strong>{result.existing}</strong> ya{" "}
-                  {result.existing === 1 ? "existía" : "existían"}
+                  · <strong>{result.existing}</strong>{" "}
+                  {result.existing === 1
+                    ? "duplicado ya existente"
+                    : "duplicados ya existentes"}
+                </>
+              )}
+              {result.leadsCreated > 0 && (
+                <>
+                  {" "}
+                  · <strong>{result.leadsCreated}</strong>{" "}
+                  {result.leadsCreated === 1
+                    ? "oportunidad creada"
+                    : "oportunidades creadas"}
                 </>
               )}
               .
@@ -104,6 +162,11 @@ export function ImportContactsDialog({
             {result.paused > 0 && (
               <p>
                 El agente quedó apagado para <strong>{result.paused}</strong>.
+              </p>
+            )}
+            {result.skipped.length > 0 && (
+              <p>
+                Rechazados: <strong>{result.skipped.length}</strong>.
               </p>
             )}
           </div>
@@ -181,6 +244,60 @@ export function ImportContactsDialog({
                     </span>
                   </span>
                 </label>
+
+                <label className="flex items-start gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={updateExisting}
+                    onChange={(e) => setUpdateExisting(e.target.checked)}
+                    className="mt-0.5 accent-primary"
+                  />
+                  <span>
+                    Actualizar fichas de contactos existentes
+                    <span className="block text-[11px] text-text-3">
+                      Identifica contactos por teléfono y completa su ficha
+                      comercial (incl. descripción de la empresa) sin pisar
+                      notas ni conversaciones.
+                    </span>
+                  </span>
+                </label>
+
+                <div className="space-y-2 rounded-md border bg-muted/30 p-3">
+                  <label className="flex items-start gap-2 text-sm">
+                    <input
+                      type="checkbox"
+                      checked={createLeads}
+                      onChange={(e) => setCreateLeads(e.target.checked)}
+                      className="mt-0.5 accent-primary"
+                    />
+                    <span>
+                      Crear oportunidades en el Pipeline
+                      <span className="block text-[11px] text-text-3">
+                        Crea un trato para cada contacto nuevo (sin duplicar ni
+                        pisar los existentes).
+                      </span>
+                    </span>
+                  </label>
+
+                  {createLeads && stages.length > 0 && (
+                    <div className="pl-6">
+                      <label className="block text-xs text-text-3">
+                        Etapa por defecto (si el CSV no especifica etapa)
+                        <select
+                          value={defaultStageId}
+                          onChange={(e) => setDefaultStageId(e.target.value)}
+                          className="mt-1 block h-8 w-full rounded-md border border-input bg-card px-2 text-xs text-foreground"
+                        >
+                          {stages.map((s) => (
+                            <option key={s.id} value={s.id}>
+                              {s.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+                  )}
+                </div>
               </div>
             )}
           </>

@@ -34,5 +34,6 @@ export const BRAND_CYAN_ON_TILE = "#3fdcff";
  * "Vocero", así que una instancia sin configurar la ve de inmediato.
  */
 export function isVoceroName(name: string): boolean {
-  return name.trim().toLowerCase() === "vocero";
+  const n = name.trim().toLowerCase();
+  return n === "recept pymia" || n === "vocero";
 }

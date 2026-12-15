@@ -1,7 +1,6 @@
 import type { Branding } from "@/lib/branding";
 import {
   BRAND_CYAN,
-  BRAND_CYAN_ON_TILE,
   BRAND_MARK_BODY,
   BRAND_MARK_STROKE,
   BRAND_MARK_TAIL,
@@ -61,10 +60,13 @@ export function BrandTile({
   branding: BrandingMark;
   className?: string;
 }) {
+  const isDefaultRecept = !branding.favicon && isVoceroName(branding.name);
   return (
     <span
       className={cn(
-        "brand-tile flex shrink-0 items-center justify-center overflow-hidden text-brand-fg",
+        isDefaultRecept
+          ? "flex shrink-0 items-center justify-center overflow-hidden bg-transparent"
+          : "brand-tile flex shrink-0 items-center justify-center overflow-hidden text-brand-fg",
         className
       )}
       aria-hidden
@@ -78,8 +80,13 @@ export function BrandTile({
           alt=""
           className="h-full w-full object-contain"
         />
-      ) : isVoceroName(branding.name) ? (
-        <BrandMark className="h-[64%] w-[64%]" cyan={BRAND_CYAN_ON_TILE} />
+      ) : isDefaultRecept ? (
+        // eslint-disable-next-line @next/next/no-img-element
+        <img
+          src="/brand/recept-pymia-icon.png"
+          alt="Recept Pymia"
+          className="h-full w-full object-contain"
+        />
       ) : (
         <span className="font-bold leading-none">{faviconInitial(branding.name)}</span>
       )}
@@ -87,48 +94,49 @@ export function BrandTile({
   );
 }
 
-const WORDMARK_SIZE = {
-  md: "text-[21px]",
-  lg: "text-[30px]",
-} as const;
-
-const MARK_SIZE = {
-  md: "h-[24px] w-[24px]",
-  lg: "h-[34px] w-[34px]",
-} as const;
-
 const TILE_SIZE = {
   md: "h-[30px] w-[30px] rounded-[9px] text-[15px]",
   lg: "h-[44px] w-[44px] rounded-[13px] text-[22px]",
 } as const;
 
+type BrandLogoSize = keyof typeof TILE_SIZE;
+
 /**
- * La marca completa, como en la cabecera de la landing: trazo + wordmark
- * "vocero" en minúsculas y bien apretado. Una instancia rebautizada ve en su
- * lugar el mosaico con la inicial y su nombre (white-label). Con logo subido
- * gana el logo, se llame como se llame: quien sube un archivo quiere verlo.
+ * La marca completa Recept Pymia (variante horizontal o vertical). Una instancia
+ * rebautizada ve en su lugar el mosaico con la inicial y su nombre (white-label).
  */
 export function BrandLogo({
   branding,
   size = "md",
+  variant = "horizontal",
   className,
 }: {
   branding: BrandingMark;
-  size?: keyof typeof WORDMARK_SIZE;
+  size?: BrandLogoSize;
+  variant?: "horizontal" | "vertical";
   className?: string;
 }) {
   if (isVoceroName(branding.name) && !branding.favicon) {
-    return (
-      <span className={cn("flex items-center gap-2 text-foreground", className)}>
-        <BrandMark className={cn("shrink-0 text-brand", MARK_SIZE[size])} />
-        <span
-          className={cn(
-            "font-[800] leading-none tracking-[-0.045em]",
-            WORDMARK_SIZE[size]
-          )}
-        >
-          vocero
+    if (variant === "vertical") {
+      return (
+        <span className={cn("inline-flex items-center justify-center", className)}>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src="/brand/recept-pymia-vertical.png"
+            alt="Recept Pymia"
+            className="h-[116px] w-auto object-contain"
+          />
         </span>
+      );
+    }
+    return (
+      <span className={cn("inline-flex min-w-0 items-center", className)}>
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img
+          src="/brand/recept-pymia-horizontal.png"
+          alt="Recept Pymia"
+          className={cn("w-auto object-contain", size === "lg" ? "h-12" : "h-8")}
+        />
       </span>
     );
   }

@@ -90,10 +90,10 @@ export function sniffFaviconMime(bytes: Uint8Array): FaviconMime | null {
   return null;
 }
 
-/** Inicial que se dibuja. Vacío o raro cae a la V de Vocero. */
+/** Inicial que se dibuja. Vacío o raro cae a la R de Recept Pymia. */
 export function faviconInitial(name: string): string {
   const c = name.trim().charAt(0).toUpperCase();
-  return c || "V";
+  return c || "R";
 }
 
 /**
@@ -148,7 +148,7 @@ export function faviconCacheKey(
 ): string {
   if (branding.favicon) return `u${branding.favicon.version}`;
   let h = 0;
-  const semilla = `${branding.name}|${branding.accent}`;
+  const semilla = `rp1|${branding.name}|${branding.accent}`;
   for (let i = 0; i < semilla.length; i++) {
     h = (h * 31 + semilla.charCodeAt(i)) >>> 0;
   }

@@ -24,10 +24,10 @@ export default async function AuthLayout({
 
       <div className="relative w-full max-w-sm">
         <div className="mb-8 flex flex-col items-center gap-4 text-center">
-          <BrandLogo branding={branding} size="lg" />
+          <BrandLogo branding={branding} size="lg" variant="vertical" />
           {vocero ? (
-            <h1 className="text-[24px] font-bold leading-tight tracking-[-0.03em]">
-              El CRM{" "}
+            <h1 className="text-[22px] font-bold leading-tight tracking-[-0.03em]">
+              Tu secretaría{" "}
               <span
                 className="bg-clip-text font-serif text-[1.18em] font-normal italic tracking-[-0.01em] text-transparent"
                 style={{
@@ -35,7 +35,7 @@ export default async function AuthLayout({
                     "linear-gradient(92deg, var(--accent) 12%, #00b4f0 88%)",
                 }}
               >
-                que es tuyo.
+                comercial inteligente.
               </span>
             </h1>
           ) : (
