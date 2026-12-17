@@ -45,6 +45,8 @@ export const GET = conSesion(async (session, req: Request) => {
   });
 });
 
+const resourceIdSchema = z.string().regex(/^[1-9][0-9]{0,18}$/).nullish();
+
 const postSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("session"),
@@ -52,12 +54,16 @@ const postSchema = z.discriminatedUnion("kind", [
     conversationId: z.string().min(1).nullish(),
     startUtc: z.string().min(1),
     notes: z.string().nullish(),
+    resourceId: resourceIdSchema,
+    initialInterview: z.boolean().optional(),
+    meetingType: z.enum(["entrevista", "soporte", "devolucion"]).optional(),
   }),
   z.object({
     kind: z.literal("block"),
     startUtc: z.string().min(1),
     durationMinutes: z.number().int().min(5).max(600),
     notes: z.string().nullish(),
+    resourceId: resourceIdSchema,
   }),
 ]);
 
@@ -83,9 +89,13 @@ export const POST = conSesion(async (session, req: Request) => {
         startUtc: body.data.startUtc,
         durationMinutes: body.data.durationMinutes,
         notes: body.data.notes ?? null,
+        resourceId: body.data.resourceId ? BigInt(body.data.resourceId) : null,
       });
       return Response.json({ booking: { id: block.id } }, { status: 201 });
     }
+
+    const isInitialInterview =
+      body.data.initialInterview ?? (body.data.meetingType === "entrevista");
 
     const result = await createSessionBooking({
       organizationId: session.organizationId,
@@ -93,6 +103,8 @@ export const POST = conSesion(async (session, req: Request) => {
       conversationId: body.data.conversationId ?? null,
       startUtc: body.data.startUtc,
       notes: body.data.notes ?? null,
+      resourceId: body.data.resourceId ? BigInt(body.data.resourceId) : null,
+      initialInterview: isInitialInterview,
       source: "manual",
       requireOffer: false,
     });

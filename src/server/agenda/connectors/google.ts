@@ -35,6 +35,8 @@ import {
  */
 
 export const GOOGLE_SCOPE = "https://www.googleapis.com/auth/calendar.events";
+// Additional consent only for installations that use external availability.
+export const GOOGLE_FREEBUSY_SCOPE = "https://www.googleapis.com/auth/calendar.events.freebusy";
 
 /** Cuántas veces se re-lee el evento esperando el enlace de Meet. */
 const CONFERENCE_POLLS = 3;
@@ -68,7 +70,7 @@ function claveDeToken(creds: GoogleCreds): string {
     .digest("hex");
 }
 
-async function getAccessToken(creds: GoogleCreds): Promise<string> {
+async function getAccessToken(creds: GoogleCreds, signal?: AbortSignal | null): Promise<string> {
   const key = claveDeToken(creds);
   const cached = getCachedGoogleToken(key);
   if (cached) return cached;
@@ -77,6 +79,7 @@ async function getAccessToken(creds: GoogleCreds): Promise<string> {
   try {
     res = await fetch(`${getEnv().GOOGLE_OAUTH_BASE_URL}/token`, {
       method: "POST",
+      signal,
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
         client_id: creds.clientId,
@@ -116,7 +119,7 @@ async function googleFetch(
   path: string,
   init: RequestInit & { allow404?: boolean } = {}
 ): Promise<unknown> {
-  const token = await getAccessToken(creds);
+  const token = await getAccessToken(creds, init.signal);
   let res: Response;
   try {
     res = await fetch(`${getEnv().GOOGLE_CAL_BASE_URL}${path}`, {
@@ -142,6 +145,96 @@ async function googleFetch(
     );
   }
   return await res.json().catch(() => null);
+}
+
+export type GoogleBusyInterval = Readonly<{ startUtc: string; endUtc: string }>;
+export type GoogleBusyRange = Readonly<{ startUtc: string; endUtc: string }>;
+
+function availabilityError(message: string): never {
+  throw new ConnectorError("google", message);
+}
+
+function availabilityObject(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return availabilityError("Google: disponibilidad no verificable");
+  }
+  return value as Record<string, unknown>;
+}
+
+function availabilityInstant(value: unknown): number {
+  if (typeof value !== "string" ||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) {
+    return availabilityError("Google: instante de disponibilidad inválido");
+  }
+  const stamp = Date.parse(value);
+  if (!Number.isFinite(stamp)) return availabilityError("Google: instante de disponibilidad inválido");
+  return stamp;
+}
+
+/**
+ * Read-only availability evidence, NOT a reservation or a lock.
+ * Calendar IDs MUST come from the authorized server-side consultant mapping,
+ * never from an untrusted chat/browser request. Reuses existing OAuth.
+ * Any missing calendar, partial error or malformed interval fails closed.
+ * No group expansion or silent fallback to local availability.
+ */
+export async function queryGoogleFreeBusy(
+  creds: GoogleCreds,
+  range: GoogleBusyRange,
+  calendarIds: readonly string[] = [creds.calendarId]
+): Promise<ReadonlyMap<string, readonly GoogleBusyInterval[]>> {
+  const start = availabilityInstant(range.startUtc);
+  const end = availabilityInstant(range.endUtc);
+  if (end <= start || end - start > 92 * 86400000 ||
+      calendarIds.length < 1 || calendarIds.length > 50 ||
+      new Set(calendarIds).size !== calendarIds.length ||
+      calendarIds.some(id => typeof id !== "string" || !id.trim() || id !== id.trim() || id.length > 1024)) {
+    return availabilityError("Google: rango o calendarios de disponibilidad inválidos");
+  }
+
+  const response = availabilityObject(await googleFetch(creds, "/freeBusy", {
+    method: "POST",
+    signal: AbortSignal.timeout(10000),
+    body: JSON.stringify({
+      timeMin: new Date(start).toISOString(),
+      timeMax: new Date(end).toISOString(),
+      timeZone: "UTC",
+      calendarExpansionMax: 50,
+      items: calendarIds.map(id => ({ id })),
+    }),
+  }));
+
+  if (response.kind !== "calendar#freeBusy" ||
+      availabilityInstant(response.timeMin) !== start ||
+      availabilityInstant(response.timeMax) !== end ||
+      (response.groups !== undefined && Object.keys(availabilityObject(response.groups)).length !== 0)) {
+    return availabilityError("Google: respuesta de disponibilidad incompleta");
+  }
+  const calendars = availabilityObject(response.calendars);
+  if (Object.keys(calendars).length !== calendarIds.length) {
+    return availabilityError("Google: calendarios de disponibilidad incompletos");
+  }
+  const result = new Map<string, readonly GoogleBusyInterval[]>();
+  for (const id of calendarIds) {
+    if (!Object.prototype.hasOwnProperty.call(calendars, id)) {
+      return availabilityError("Google: calendario solicitado no verificado");
+    }
+    const calendar = availabilityObject(calendars[id]);
+    if ((calendar.errors !== undefined &&
+        (!Array.isArray(calendar.errors) || calendar.errors.length !== 0)) ||
+        !Array.isArray(calendar.busy)) {
+      return availabilityError("Google: disponibilidad del calendario desconocida");
+    }
+    const busy = calendar.busy.map(value => {
+      const period = availabilityObject(value);
+      const from = availabilityInstant(period.start);
+      const to = availabilityInstant(period.end);
+      if (from >= to) return availabilityError("Google: intervalo ocupado inválido");
+      return { startUtc: new Date(from).toISOString(), endUtc: new Date(to).toISOString() };
+    });
+    result.set(id, busy);
+  }
+  return result;
 }
 
 type GoogleEvent = {

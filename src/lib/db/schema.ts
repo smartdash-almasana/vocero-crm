@@ -1,4 +1,6 @@
 import {
+  bigint,
+  bigserial,
   boolean,
   check,
   index,
@@ -408,6 +410,10 @@ export const conversation = pgTable(
      * origen del mensaje no basta, porque un recordatorio sale como operador.
      */
     lastTeamOutAt: timestamp("last_team_out_at"),
+    agendaResourceId: bigint("agenda_resource_id", { mode: "bigint" }),
+    agendaInitialInterview: boolean("agenda_initial_interview")
+      .notNull()
+      .default(false),
     createdAt: timestamp("created_at").notNull().defaultNow(),
     updatedAt: timestamp("updated_at").notNull().defaultNow(),
   },
@@ -880,6 +886,17 @@ export const calendarSettings = pgTable(
  * La cita. Una sola tabla para sesiones y bloqueos manuales: un bloqueo es
  * una cita sin contacto que ocupa agenda igual.
  */
+// La identidad de recurso se administra en el servidor; no es una identidad
+// ni una agenda alternativa. Las restricciones compuestas viven en 0033.
+export const agendaResource = pgTable("agenda_resource", {
+  id: bigserial("id", { mode: "bigint" }).primaryKey(),
+  organizationId: text("organization_id").notNull().references(() => organization.id),
+  calendarId: text("calendar_id").notNull(),
+  label: text("label").notNull(),
+  active: boolean("active").notNull().default(true),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
 export const booking = pgTable(
   "booking",
   {
@@ -887,6 +904,9 @@ export const booking = pgTable(
     organizationId: text("organization_id")
       .notNull()
       .references(() => organization.id, { onDelete: "cascade" }),
+    /** Null = reserva o bloqueo global heredado; no inventar un recurso. */
+    resourceId: bigint("resource_id", { mode: "bigint" }),
+    initialInterview: boolean("initial_interview").notNull().default(false),
     kind: text("kind", { enum: ["session", "block"] })
       .notNull()
       .default("session"),
@@ -936,19 +956,9 @@ export const booking = pgTable(
   (t) => [
     index("booking_org_when_idx").on(t.organizationId, t.scheduledAt),
     index("booking_org_status_idx").on(t.organizationId, t.status),
-    /**
-     * Anti doble-booking ATÓMICO. La re-validación al confirmar deja una
-     * ventana entre leer y escribir; esto la cierra en la BASE: dos
-     * confirmaciones simultáneas del mismo instante no pueden ganar las dos, y
-     * la perdedora recibe un 23505 que el servicio traduce a `slot_taken` con
-     * alternativas frescas. Las citas de prueba quedan fuera: no consumen la
-     * agenda real.
-     */
-    uniqueIndex("booking_org_active_slot_uq")
-      .on(t.organizationId, t.scheduledAt)
-      .where(
-        sql`${t.status} in ('agendada','realizada') and ${t.isTest} = false`
-      ),
+    // La exclusión GiST de intervalos y el FK compuesto se instalan en 0033;
+    // la generación Drizzle no soporta esta expresión de exclusión.
+
   ]
 );
 
@@ -974,6 +984,8 @@ export const offeredSlot = pgTable(
     startUtc: timestamp("start_utc").notNull(),
     /** La etiqueta EXACTA que se le mostró al cliente. */
     label: text("label").notNull(),
+    resourceId: bigint("resource_id", { mode: "bigint" }),
+    initialInterview: boolean("initial_interview").notNull().default(false),
     offeredAt: timestamp("offered_at").notNull().defaultNow(),
   },
   (t) => [index("offered_slot_conv_idx").on(t.conversationId, t.startUtc)]

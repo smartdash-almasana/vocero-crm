@@ -186,6 +186,26 @@ describe("la carrera del hueco", () => {
     expect(inserted).toHaveLength(0);
   });
 
+  it("un conflicto de exclusión de intervalos 23P01 se informa como horario ocupado", async () => {
+    const { createSessionBooking } = await import("@/server/agenda/service");
+    primeLookups();
+    insertThrows = { cause: { code: "23P01" } };
+    await expect(createSessionBooking({organizationId:"org_1",conversationId:"cv_1",
+      startUtc:SLOT,source:"ai",requireOffer:true})).rejects.toMatchObject({code:"slot_taken"});
+    expect(inserted).toHaveLength(0);
+  });
+
+  it("reintenta una única vez el INSERT cuando PostgreSQL detecta interbloqueo", async () => {
+    const { createSessionBooking }=await import("@/server/agenda/service");
+    primeLookups();
+    const transient=Object.defineProperty({}, "code", {get(){insertThrows=null;return "40P01";}});
+    insertThrows=transient;
+    const result=await createSessionBooking({organizationId:"org_1",conversationId:"cv_1",
+      startUtc:SLOT,source:"ai",requireOffer:true});
+    expect(result.booking).toBeDefined();
+    expect(inserted).toHaveLength(1);
+  });
+
   it("el 23505 también se reconoce cuando el driver lo envuelve en `cause`", async () => {
     const { createSessionBooking } = await import("@/server/agenda/service");
     primeLookups();
@@ -240,5 +260,75 @@ describe("la carrera del hueco", () => {
       expect(err.slots[0].startUtc).toBe(SLOT);
     });
     expect(inserted).toHaveLength(0);
+  });
+});
+
+describe("integridad de contacto y conversación al reservar", () => {
+  beforeEach(() => {
+    selectRows.length = 0;
+    inserted.length = 0;
+    insertThrows = null;
+    createMeeting.mockClear();
+    clearOffers.mockClear();
+    replaceOffers.mockClear();
+  });
+
+  it("rechaza un contacto distinto al de la conversación antes de reservar", async () => {
+    const { createSessionBooking } = await import("@/server/agenda/service");
+    selectRows.push([{ contactId: "ct_1", isTest: false }]);
+    await expect(createSessionBooking({
+      organizationId: "org_1",
+      contactId: "ct_2",
+      conversationId: "cv_1",
+      startUtc: SLOT,
+      source: "manual",
+      requireOffer: false,
+    })).rejects.toMatchObject({ code: "invalid" });
+    expect(inserted).toHaveLength(0);
+    expect(createMeeting).not.toHaveBeenCalled();
+    expect(clearOffers).not.toHaveBeenCalled();
+  });
+
+  it("rechaza un contacto que no existe en la organización autorizada", async () => {
+    const { createSessionBooking } = await import("@/server/agenda/service");
+    selectRows.push([]);
+    await expect(createSessionBooking({
+      organizationId: "org_1",
+      contactId: "ct_other",
+      startUtc: SLOT,
+      source: "manual",
+      requireOffer: false,
+    })).rejects.toMatchObject({ code: "not_found" });
+    expect(inserted).toHaveLength(0);
+    expect(createMeeting).not.toHaveBeenCalled();
+  });
+
+  it("rechaza una conversación cuyo contacto no está en la organización", async () => {
+    const { createSessionBooking } = await import("@/server/agenda/service");
+    selectRows.push([{ contactId: "ct_1", isTest: false }], []);
+    await expect(createSessionBooking({
+      organizationId: "org_1",
+      conversationId: "cv_1",
+      startUtc: SLOT,
+      source: "ai",
+      requireOffer: true,
+    })).rejects.toMatchObject({ code: "not_found" });
+    expect(inserted).toHaveLength(0);
+    expect(createMeeting).not.toHaveBeenCalled();
+  });
+
+  it("permite el par contacto y conversación coincidente", async () => {
+    const { createSessionBooking } = await import("@/server/agenda/service");
+    primeLookups();
+    await createSessionBooking({
+      organizationId: "org_1",
+      contactId: "ct_1",
+      conversationId: "cv_1",
+      startUtc: SLOT,
+      source: "manual",
+      requireOffer: false,
+    });
+    expect(inserted).toHaveLength(1);
+    expect(inserted[0]).toMatchObject({ organizationId: "org_1", contactId: "ct_1", conversationId: "cv_1" });
   });
 });

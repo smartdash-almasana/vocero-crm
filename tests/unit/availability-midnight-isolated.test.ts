@@ -1,0 +1,20 @@
+import {it,expect,vi} from "vitest";
+import postgres from "postgres";
+import {drizzle} from "drizzle-orm/postgres-js";
+import * as schema from "@/lib/db/schema";
+const sql=postgres("postgres://postgres@127.0.0.1:55487/vocero_test_disposable",{connection:{TimeZone:"UTC"}});
+const db=drizzle(sql,{schema});
+vi.mock("@/lib/db",()=>({schema,getDb:()=>db}));
+it.skipIf(process.env.VOCERO_TEST_ISOLATED!=="1")("includes an active booking starting before midnight if it overlaps the requested day",async()=>{
+ expect((await sql`select current_database() as db`)[0]?.db).toBe("vocero_test_disposable");
+ await sql`delete from organization where id = 'midnight-fixture'`;
+ await db.insert(schema.organization).values({id:"midnight-fixture",name:"Synthetic"});
+ await db.insert(schema.booking).values({id:"overnight",organizationId:"midnight-fixture",kind:"block",scheduledAt:new Date("2030-03-07T23:45:00Z"),durationMinutes:60});
+ const {computeAvailability}=await import("@/server/agenda/availability");
+ const settings={timezone:"UTC",weeklyHours:{fri:[{start:"00:00",end:"02:00"}]},slotMinutes:30,bufferMinutes:0,minNoticeHours:0,maxDaysAhead:2};
+ const result=await computeAvailability("midnight-fixture",{fromISO:"2030-03-08",toISO:"2030-03-08",now:new Date("2030-03-01T00:00:00Z"),settings:settings as Parameters<typeof computeAvailability>[1] extends {settings?:infer T} ? T : never});
+ expect(result.map(x=>x.startUtc)).not.toContain("2030-03-08T00:00:00.000Z");
+ expect(result.map(x=>x.startUtc)).not.toContain("2030-03-08T00:30:00.000Z");
+ expect(result.map(x=>x.startUtc)).toContain("2030-03-08T01:00:00.000Z");
+ await sql.end();
+});

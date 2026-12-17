@@ -7,6 +7,7 @@ import {
   rescheduleForConversation,
 } from "@/server/agenda/service";
 import { bookingErrorResponse, bookingPayload } from "@/server/agenda/http";
+import { parseResourceId } from "@/server/agenda/resources";
 
 export const dynamic = "force-dynamic";
 
@@ -27,6 +28,8 @@ const createSchema = z.object({
   conversationId: z.string().min(1),
   startUtc: z.string().min(1),
   notes: z.string().nullish(),
+  resourceId: z.union([z.string(), z.number()]).nullish(),
+  initialInterview: z.boolean().optional(),
 });
 
 const rescheduleSchema = z.object({
@@ -42,11 +45,21 @@ export async function POST(req: Request) {
   if (!body.ok) return body.response;
 
   try {
+    let resourceId: bigint | null | undefined;
+    if (body.data.resourceId !== undefined && body.data.resourceId !== null) {
+      try {
+        resourceId = parseResourceId(body.data.resourceId);
+      } catch {
+        return apiError(422, "invalid_body", "resourceId inválido");
+      }
+    }
     const result = await createSessionBooking({
       organizationId: gate.organizationId,
       conversationId: body.data.conversationId,
       startUtc: body.data.startUtc,
       notes: body.data.notes ?? null,
+      resourceId,
+      initialInterview: body.data.initialInterview,
       source: "ai",
       // La regla innegociable: el agente solo reserva lo que ya ofreció.
       requireOffer: true,

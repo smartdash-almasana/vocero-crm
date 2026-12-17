@@ -11,13 +11,19 @@ import { scoped } from "@/lib/db/tenant";
  * en cada ronda (la vigente es siempre la última) y se limpia al reservar.
  */
 
-export type OfferedSlot = { startUtc: string; label: string };
+export type OfferedSlot = {
+  startUtc: string;
+  label: string;
+  resourceId?: string | null;
+  initialInterview?: boolean;
+};
 
 /** Reemplaza TODA la oferta de la conversación, en una transacción. */
 export async function replaceOffers(
   organizationId: string,
   conversationId: string,
-  slots: OfferedSlot[]
+  slots: OfferedSlot[],
+  meta?: { resourceId?: bigint | null; initialInterview?: boolean }
 ): Promise<void> {
   const db = getDb();
   await db.transaction(async (tx) => {
@@ -38,6 +44,13 @@ export async function replaceOffers(
         conversationId,
         startUtc: new Date(s.startUtc),
         label: s.label,
+        resourceId:
+          meta?.resourceId !== undefined
+            ? meta.resourceId
+            : s.resourceId
+              ? BigInt(s.resourceId)
+              : null,
+        initialInterview: meta?.initialInterview ?? s.initialInterview ?? false,
       }))
     );
   });
@@ -52,6 +65,8 @@ export async function getOffers(
     .select({
       startUtc: schema.offeredSlot.startUtc,
       label: schema.offeredSlot.label,
+      resourceId: schema.offeredSlot.resourceId,
+      initialInterview: schema.offeredSlot.initialInterview,
     })
     .from(schema.offeredSlot)
     .where(
@@ -66,6 +81,8 @@ export async function getOffers(
   return rows.map((r) => ({
     startUtc: r.startUtc.toISOString(),
     label: r.label,
+    resourceId: r.resourceId?.toString() ?? null,
+    initialInterview: r.initialInterview,
   }));
 }
 

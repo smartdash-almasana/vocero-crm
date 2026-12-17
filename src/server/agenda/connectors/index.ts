@@ -69,7 +69,8 @@ function bind<C>(conn: AgendaConnector<C>, creds: C): BoundConnector {
 export async function bindConnector(
   organizationId: string,
   connectorId: ConnectorId,
-  settings: CalendarSettings
+  settings: CalendarSettings,
+  opts?: { calendarId?: string }
 ): Promise<BoundConnector> {
   switch (connectorId) {
     case "enlace-fijo":
@@ -94,7 +95,10 @@ export async function bindConnector(
           "Google no está conectado: faltan las credenciales"
         );
       }
-      return bind(googleConnector, creds);
+      return bind(googleConnector, {
+        ...creds,
+        ...(opts?.calendarId ? { calendarId: opts.calendarId } : {}),
+      });
     }
   }
 }

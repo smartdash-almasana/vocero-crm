@@ -9,6 +9,8 @@ import { getSettings, type CalendarSettings } from "@/server/agenda/settings";
 
 export type BookingListItem = {
   id: string;
+  resourceId: string | null;
+  initialInterview: boolean;
   kind: "session" | "block";
   status: "agendada" | "realizada" | "no_show" | "cancelada";
   source: "manual" | "ai";
@@ -123,6 +125,8 @@ function toListItem(r: Row, timezone: string): BookingListItem {
   const parts = partsInTz(scheduledAtUtc, timezone);
   return {
     id: r.booking.id,
+    resourceId: r.booking.resourceId?.toString() ?? null,
+    initialInterview: r.booking.initialInterview,
     kind: r.booking.kind,
     status: r.booking.status,
     source: r.booking.source,

@@ -1,4 +1,4 @@
-import { and, eq, gte, inArray, lte } from "drizzle-orm";
+import { and, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { getDb, schema } from "@/lib/db";
 import { scoped } from "@/lib/db/tenant";
 import {
@@ -12,6 +12,8 @@ import {
   zonedWallClockToUtc,
   type SlotUtc,
 } from "@/lib/time/slots";
+import { getGoogleCredentials } from "@/server/agenda/connectors/google-credentials";
+import { queryGoogleFreeBusy } from "@/server/agenda/connectors/google";
 import { getSettings, type CalendarSettings } from "@/server/agenda/settings";
 
 /**
@@ -81,10 +83,14 @@ export async function computeAvailability(
     fromISO?: string;
     toISO?: string;
     excludeBookingId?: string;
+    /** Identidad resuelta en servidor, nunca un calendarId del cliente. */
+    resourceId?: bigint;
+    initialInterview?: boolean;
     now?: Date;
     settings?: CalendarSettings;
   }
 ): Promise<AvailableSlot[]> {
+  if(opts?.initialInterview && opts.resourceId===undefined)throw new Error("AGENDA_RESOURCE_REQUIRED");
   const settings = opts?.settings ?? (await getSettings(organizationId));
   const now = opts?.now ?? new Date();
   const tz = settings.timezone;
@@ -95,17 +101,31 @@ export async function computeAvailability(
   const candidates = buildCandidateSlots(settings, from, to);
   if (candidates.length === 0) return [];
 
+  const fromUtc=zonedWallClockToUtc(from, "00:00", tz);
+  const toUtc=zonedWallClockToUtc(addDaysISO(to,1), "00:00", tz);
+  if(!fromUtc||!toUtc) throw new Error("AGENDA_RANGE_INVALID");
   const busy = await getBusyIntervals(organizationId, {
-    fromUtc: zonedWallClockToUtc(from, "00:00", tz) ?? new Date(0),
-    toUtc:
-      zonedWallClockToUtc(addDaysISO(to, 1), "00:00", tz) ??
-      new Date(now.getTime() + 86_400_000 * 61),
-    excludeBookingId: opts?.excludeBookingId,
+    fromUtc,toUtc,excludeBookingId:opts?.excludeBookingId,resourceId:opts?.resourceId,
   });
 
+  if(opts?.resourceId !== undefined){
+    const [resource]=await getDb().select().from(schema.agendaResource).where(scoped(
+      schema.agendaResource.organizationId,organizationId,
+      and(eq(schema.agendaResource.id,opts.resourceId),eq(schema.agendaResource.active,true))
+    )).limit(1);
+    if(!resource)throw new Error("AGENDA_RESOURCE_UNAVAILABLE");
+    const credentials=await getGoogleCredentials(organizationId);
+    if(!credentials||credentials.status!=="connected")throw new Error("AGENDA_EXTERNAL_AVAILABILITY_UNAVAILABLE");
+    const calendars=await queryGoogleFreeBusy(credentials,{startUtc:fromUtc.toISOString(),endUtc:toUtc.toISOString()},[resource.calendarId]);
+    const external=calendars.get(resource.calendarId);
+    if(!external||calendars.size!==1)throw new Error("AGENDA_EXTERNAL_AVAILABILITY_UNAVAILABLE");
+    busy.push(...external);
+  }
   return filterFreeSlots(candidates, busy, {
     now,
-    minNoticeHours: settings.minNoticeHours,
+    // Seven days applies only to the explicitly resource-scoped initial route;
+    // legacy agenda retains its own configured policy.
+    minNoticeHours: opts?.initialInterview ? Math.max(settings.minNoticeHours,168) : settings.minNoticeHours,
     timezone: tz,
   });
 }
@@ -125,7 +145,7 @@ export async function computeAvailability(
 export async function findSlot(
   organizationId: string,
   whenISO: string,
-  opts?: { excludeBookingId?: string; now?: Date; settings?: CalendarSettings }
+  opts?: { excludeBookingId?: string; resourceId?: bigint; initialInterview?: boolean; now?: Date; settings?: CalendarSettings }
 ): Promise<AvailableSlot | null> {
   const target = Date.parse(whenISO);
   if (Number.isNaN(target)) return null;
@@ -137,6 +157,8 @@ export async function findSlot(
     fromISO: addDaysISO(dayInTz, -1),
     toISO: addDaysISO(dayInTz, 1),
     excludeBookingId: opts?.excludeBookingId,
+    resourceId: opts?.resourceId,
+    initialInterview:opts?.initialInterview,
     now: opts?.now,
     settings,
   });
@@ -145,7 +167,7 @@ export async function findSlot(
 
 async function getBusyIntervals(
   organizationId: string,
-  input: { fromUtc: Date; toUtc: Date; excludeBookingId?: string }
+  input: { fromUtc: Date; toUtc: Date; excludeBookingId?: string; resourceId?: bigint }
 ): Promise<SlotUtc[]> {
   const db = getDb();
   const rows = await db
@@ -164,8 +186,12 @@ async function getBusyIntervals(
           inArray(schema.booking.status, ["agendada", "realizada"]),
           // Sandbox: una cita de prueba no consume la agenda real.
           eq(schema.booking.isTest, false),
-          gte(schema.booking.scheduledAt, input.fromUtc),
-          lte(schema.booking.scheduledAt, input.toUtc)
+          // Legacy entries and manual blocks affect every resource.
+          input.resourceId === undefined ? undefined : or(isNull(schema.booking.resourceId),eq(schema.booking.resourceId,input.resourceId)),
+          // Intersect the entire interval, including a booking that started
+          // before the requested range (e.g. a block spanning midnight).
+          sql`${schema.booking.scheduledAt} + (${schema.booking.durationMinutes} * interval '1 minute') > ${input.fromUtc.toISOString()}::timestamptz`,
+          lt(schema.booking.scheduledAt, input.toUtc)
         )
       )
     );

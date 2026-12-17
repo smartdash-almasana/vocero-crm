@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { apiError, parseBody, withAuth } from "@/lib/api";
 import { agendaDisabledResponse, agendaEnabled } from "@/server/agenda/flag";
-import { googleConnector } from "@/server/agenda/connectors/google";
+import { googleConnector, queryGoogleFreeBusy } from "@/server/agenda/connectors/google";
 import {
   deleteGoogleCredentials,
   getGoogleCredentials,
@@ -13,9 +13,26 @@ export const dynamic = "force-dynamic";
 
 /** 015 — Conexión de Google Calendar. Los secretos entran y no vuelven a salir. */
 
-export const GET = withAuth(async (session) => {
+export const GET = withAuth(async (session, req: Request) => {
   if (!agendaEnabled()) return agendaDisabledResponse();
   const creds = await getGoogleCredentials(session.organizationId);
+  // Explicit read-only probe of the CURRENT organization's stored OAuth grant.
+  // Never accept a calendar ID or credentials from the caller here.
+  if (new URL(req.url).searchParams.get("check") === "freebusy") {
+    const headers = { "cache-control": "no-store" };
+    if (!creds) return Response.json({ availability: "NOT_CONFIGURED" }, { status: 409, headers });
+    const now = new Date(Math.floor(Date.now() / 1000) * 1000);
+    try {
+      await queryGoogleFreeBusy(creds, {
+        startUtc: now.toISOString(),
+        endUtc: new Date(now.getTime() + 86400000).toISOString(),
+      });
+      return Response.json({ availability: "VERIFIED" }, { headers });
+    } catch {
+      // Do not leak OAuth response details, secrets or private calendar entries.
+      return Response.json({ availability: "UNKNOWN" }, { status: 503, headers });
+    }
+  }
   if (!creds) return Response.json({ connection: null });
   return Response.json({
     connection: {

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CONNECTOR_META, CONNECTOR_ORDER } from "@/lib/agenda-connectors";
 import { enlaceFijoConnector } from "@/server/agenda/connectors/enlace-fijo";
 import { zoomConnector, ZOOM_SCOPES } from "@/server/agenda/connectors/zoom";
-import { googleConnector } from "@/server/agenda/connectors/google";
+import { googleConnector, queryGoogleFreeBusy } from "@/server/agenda/connectors/google";
 import { ConnectorError } from "@/server/agenda/connectors/types";
 import { clearZoomTokenCache } from "@/server/agenda/connectors/zoom-credentials";
 import { clearGoogleTokenCache } from "@/server/agenda/connectors/google-credentials";
@@ -325,5 +325,93 @@ describe("google", () => {
         // El mensaje nombra la causa más común: la app OAuth en modo prueba.
         /modo prueba/.test(err.message)
     );
+  });
+});
+
+
+describe("google freeBusy — shared calendars, fail closed", () => {
+  const creds = {
+    clientId: "cli_busy", clientSecret: "sec_test", refreshToken: "ref_test",
+    calendarId: "consultor-a@example.test", status: "connected" as const,
+  };
+  const range = {
+    startUtc: "2026-12-22T12:00:00.000Z",
+    endUtc: "2026-12-22T18:00:00.000Z",
+  };
+  const ids = [creds.calendarId, "consultor-b@example.test"];
+  const response = (calendars: Record<string, unknown>) => ({
+    kind: "calendar#freeBusy", timeMin: range.startUtc, timeMax: range.endUtc,
+    calendars,
+  });
+  const fetchFor = (body: unknown, status = 200) => {
+    const mock = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (url.endsWith("/token")) {
+        return Response.json({ access_token: "tk_busy", expires_in: 3600 });
+      }
+      return Response.json(body, { status });
+    });
+    vi.stubGlobal("fetch", mock);
+    return mock;
+  };
+  beforeEach(() => clearGoogleTokenCache());
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("queries both calendars once and keeps their busy intervals separate", async () => {
+    const mock = fetchFor(response({
+      [ids[0]!]: { busy: [{ start: "2026-12-22T10:00:00-03:00", end: "2026-12-22T11:00:00-03:00" }] },
+      [ids[1]!]: { busy: [] },
+    }));
+    const result = await queryGoogleFreeBusy(creds, range, ids);
+    expect(result.get(ids[0]!)).toEqual([{ startUtc: "2026-12-22T13:00:00.000Z", endUtc: "2026-12-22T14:00:00.000Z" }]);
+    expect(result.get(ids[1]!)).toEqual([]);
+    const call = mock.mock.calls.find(([url]) => url.endsWith("/freeBusy"));
+    expect(call?.[1]?.method).toBe("POST");
+    expect(JSON.parse(String(call?.[1]?.body)).items).toEqual(ids.map(id => ({ id })));
+    expect(mock.mock.calls.filter(([url]) => url.endsWith("/freeBusy"))).toHaveLength(1);
+  });
+
+  it("defaults to the stored calendar, without a browser-provided ID", async () => {
+    fetchFor(response({ [creds.calendarId]: { busy: [] } }));
+    expect((await queryGoogleFreeBusy(creds, range)).get(creds.calendarId)).toEqual([]);
+  });
+
+  it("rejects a successful HTTP response with a per-calendar error", async () => {
+    fetchFor(response({
+      [ids[0]!]: { busy: [] },
+      [ids[1]!]: { errors: [{ domain: "calendar", reason: "notFound" }], busy: [] },
+    }));
+    await expect(queryGoogleFreeBusy(creds, range, ids)).rejects.toThrow(ConnectorError);
+  });
+
+  it("rejects missing or unexpected calendar IDs", async () => {
+    fetchFor(response({ [ids[0]!]: { busy: [] }, "other@example.test": { busy: [] } }));
+    await expect(queryGoogleFreeBusy(creds, range, ids)).rejects.toThrow(ConnectorError);
+  });
+
+  it("rejects an absent busy array instead of treating it as free", async () => {
+    fetchFor(response({ [creds.calendarId]: {} }));
+    await expect(queryGoogleFreeBusy(creds, range)).rejects.toThrow(ConnectorError);
+  });
+
+  it("rejects reversed busy intervals", async () => {
+    fetchFor(response({ [creds.calendarId]: { busy: [{ start: range.endUtc, end: range.startUtc }] } }));
+    await expect(queryGoogleFreeBusy(creds, range)).rejects.toThrow(ConnectorError);
+  });
+
+  it("rejects a response covering a different range", async () => {
+    fetchFor({ ...response({ [creds.calendarId]: { busy: [] } }), timeMax: range.startUtc });
+    await expect(queryGoogleFreeBusy(creds, range)).rejects.toThrow(ConnectorError);
+  });
+
+  it("does not report free time when OAuth scope is insufficient", async () => {
+    fetchFor({ error: { code: 403 } }, 403);
+    await expect(queryGoogleFreeBusy(creds, range)).rejects.toMatchObject({ status: 403 });
+  });
+
+  it("rejects invalid ranges and duplicate calendar IDs before transport", async () => {
+    const mock = fetchFor({});
+    await expect(queryGoogleFreeBusy(creds, { startUtc: range.endUtc, endUtc: range.startUtc })).rejects.toThrow(ConnectorError);
+    await expect(queryGoogleFreeBusy(creds, range, [ids[0]!, ids[0]!])).rejects.toThrow(ConnectorError);
+    expect(mock).not.toHaveBeenCalled();
   });
 });

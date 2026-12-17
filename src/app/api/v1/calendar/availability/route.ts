@@ -3,4 +3,4 @@ import * as h from "@/server/http/calendar-availability";
 
 export const dynamic = "force-dynamic";
 
-export const GET = withApiKey("configure", h.GET);
+export const GET = withApiKey("read", h.GET);

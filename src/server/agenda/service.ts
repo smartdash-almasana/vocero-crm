@@ -9,6 +9,7 @@ import {
   findSlot,
   type AvailableSlot,
 } from "@/server/agenda/availability";
+import { resolveAgendaResource } from "@/server/agenda/resources";
 import { getSettings, type CalendarSettings } from "@/server/agenda/settings";
 import {
   clearOffers,
@@ -95,6 +96,8 @@ export async function createSessionBooking(input: {
    * que reserva sin oferta previa.
    */
   requireOffer: boolean;
+  resourceId?: bigint | null;
+  initialInterview?: boolean;
   now?: Date;
 }): Promise<BookingResult> {
   const db = getDb();
@@ -108,11 +111,15 @@ export async function createSessionBooking(input: {
   let isTest = false;
   let contactId = input.contactId ?? null;
   let contactName = "";
+  let resolvedResourceId: bigint | null = input.resourceId ?? null;
+  let initialInterview = input.initialInterview ?? false;
   if (input.conversationId) {
     const rows = await db
       .select({
         contactId: schema.conversation.contactId,
         isTest: schema.conversation.isTest,
+        agendaResourceId: schema.conversation.agendaResourceId,
+        agendaInitialInterview: schema.conversation.agendaInitialInterview,
       })
       .from(schema.conversation)
       .where(
@@ -125,14 +132,23 @@ export async function createSessionBooking(input: {
       .limit(1);
     const conv = rows[0];
     if (!conv) throw new BookingError("not_found", "Conversación no encontrada");
+    if (contactId !== null && contactId !== conv.contactId) {
+      throw new BookingError("invalid", "El contacto no corresponde a la conversación");
+    }
     isTest = conv.isTest;
-    contactId = contactId ?? conv.contactId;
+    contactId = conv.contactId;
+    if (resolvedResourceId === null && conv.agendaResourceId != null) {
+      resolvedResourceId = conv.agendaResourceId;
+    }
+    if (!input.initialInterview && conv.agendaInitialInterview) {
+      initialInterview = true;
+    }
   }
 
   if (!contactId) {
     throw new BookingError("invalid", "La cita necesita un contacto");
   }
-  contactName = await getContactName(input.organizationId, contactId);
+  contactName = await getContactName(input.organizationId, contactId, true);
 
   // REGLA 1: solo se reserva lo que se ofreció.
   if (input.requireOffer) {
@@ -143,26 +159,91 @@ export async function createSessionBooking(input: {
       );
     }
     const offers = await getOffers(input.organizationId, input.conversationId);
-    if (!findOffered(offers, input.startUtc)) {
+    const matchedOffer = findOffered(offers, input.startUtc);
+    if (!matchedOffer) {
       throw new BookingError(
         "slot_not_offered",
         "Ese horario no se ofreció en esta conversación",
         offers
       );
     }
+    if (matchedOffer.resourceId) {
+      const offerRes = BigInt(matchedOffer.resourceId);
+      if (resolvedResourceId !== null && resolvedResourceId !== offerRes) {
+        throw new BookingError("slot_not_offered", "El recurso no coincide con la oferta", offers);
+      }
+      resolvedResourceId = offerRes;
+    }
+    if (matchedOffer.initialInterview) initialInterview = true;
+  }
+
+  if (resolvedResourceId !== null) {
+    try {
+      await resolveAgendaResource(input.organizationId, resolvedResourceId, { requireActive: true });
+    } catch {
+      throw new BookingError("invalid", "Recurso de agenda no disponible");
+    }
+  }
+
+  // Idempotencia: si ya existe la misma reserva activa para esta conversación/instante/recurso, devolverla.
+  if (input.conversationId && resolvedResourceId !== null) {
+    const requestedMs = Date.parse(input.startUtc);
+    if (Number.isFinite(requestedMs)) {
+      const existingRows = await db
+        .select()
+        .from(schema.booking)
+        .where(
+          scoped(
+            schema.booking.organizationId,
+            input.organizationId,
+            and(
+              eq(schema.booking.conversationId, input.conversationId),
+              eq(schema.booking.kind, "session"),
+              eq(schema.booking.status, "agendada"),
+              eq(schema.booking.scheduledAt, new Date(requestedMs))
+            )
+          )
+        )
+        .limit(1);
+      const existing = existingRows[0];
+      if (existing && (existing.resourceId ?? null) === resolvedResourceId) {
+        const deliveredExisting = existing.linkPending
+          ? await deliverMeeting(existing, settings, contactName)
+          : existing;
+        return {
+          booking: deliveredExisting,
+          meetingLink: deliveredExisting.meetingLink,
+          linkPending: deliveredExisting.linkPending,
+          label: labelInTz(deliveredExisting.scheduledAt.toISOString(), settings.timezone),
+        };
+      }
+    }
   }
 
   // REGLA 2 (primera mitad): el hueco debe seguir libre AHORA.
-  const slot = await findSlot(input.organizationId, input.startUtc, {
-    now: input.now,
-    settings,
-  });
+  let slot: AvailableSlot | null;
+  try {
+    slot = await findSlot(input.organizationId, input.startUtc, {
+      resourceId: resolvedResourceId ?? undefined,
+      initialInterview,
+      now: input.now,
+      settings,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "";
+    if (msg === "AGENDA_EXTERNAL_AVAILABILITY_UNAVAILABLE" || msg === "AGENDA_RESOURCE_UNAVAILABLE") {
+      throw new BookingError("slot_taken", "No pudimos verificar la disponibilidad externa del calendario");
+    }
+    throw err;
+  }
   if (!slot) {
     throw new BookingError(
       "slot_taken",
       "Ese horario ya no está disponible",
       await refreshOffer(input.organizationId, input.conversationId, {
         now: input.now,
+        resourceId: resolvedResourceId,
+        initialInterview,
       })
     );
   }
@@ -181,11 +262,13 @@ export async function createSessionBooking(input: {
 
   let booking: BookingRow;
   try {
-    const inserted = await db
+    const inserted = await retryDatabaseDeadlock(async () => await db
       .insert(schema.booking)
       .values({
         id: newId("booking"),
         organizationId: input.organizationId,
+        resourceId: resolvedResourceId,
+        initialInterview,
         kind: "session",
         source: input.source === "ai" ? "ai" : "manual",
         contactId,
@@ -199,7 +282,7 @@ export async function createSessionBooking(input: {
         isTest,
         notes: input.notes ?? null,
       })
-      .returning();
+      .returning());
     booking = inserted[0]!;
   } catch (err) {
     // REGLA 2 (segunda mitad): la llave única cierra la carrera exacta. Dos
@@ -211,6 +294,8 @@ export async function createSessionBooking(input: {
         "Ese horario acaba de ocuparse",
         await refreshOffer(input.organizationId, input.conversationId, {
           now: input.now,
+          resourceId: resolvedResourceId,
+          initialInterview,
         })
       );
     }
@@ -254,9 +339,17 @@ export async function createBlock(input: {
   startUtc: string;
   durationMinutes: number;
   notes?: string | null;
+  resourceId?: bigint | null;
 }): Promise<BookingRow> {
   if (Number.isNaN(Date.parse(input.startUtc))) {
     throw new BookingError("invalid", "Instante inválido");
+  }
+  if (input.resourceId != null) {
+    try {
+      await resolveAgendaResource(input.organizationId, input.resourceId, { requireActive: true });
+    } catch {
+      throw new BookingError("invalid", "Recurso de agenda no disponible");
+    }
   }
   const db = getDb();
   try {
@@ -265,6 +358,7 @@ export async function createBlock(input: {
       .values({
         id: newId("booking"),
         organizationId: input.organizationId,
+        resourceId: input.resourceId ?? null,
         kind: "block",
         source: "manual",
         scheduledAt: new Date(input.startUtc),
@@ -300,22 +394,33 @@ export async function rescheduleBooking(input: {
 
   const settings = await getSettings(input.organizationId);
   // excludeBookingId: la propia cita no debe bloquearse a sí misma.
-  const slot = await findSlot(input.organizationId, input.startUtc, {
-    excludeBookingId: booking.id,
-    now: input.now,
-    settings,
-  });
+  let slot: AvailableSlot | null;
+  try {
+    slot = await findSlot(input.organizationId, input.startUtc, {
+      excludeBookingId: booking.id,
+      resourceId: booking.resourceId ?? undefined,
+      initialInterview: booking.initialInterview,
+      now: input.now,
+      settings,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "";
+    if (msg === "AGENDA_EXTERNAL_AVAILABILITY_UNAVAILABLE" || msg === "AGENDA_RESOURCE_UNAVAILABLE") {
+      throw new BookingError("slot_taken", "No pudimos verificar la disponibilidad externa del calendario");
+    }
+    throw err;
+  }
   if (!slot) {
     throw new BookingError("slot_taken", "Ese horario ya no está disponible");
   }
 
   let next: BookingRow;
   try {
-    const updated = await db
+    const updated = await retryDatabaseDeadlock(async () => await db
       .update(schema.booking)
       .set({ scheduledAt: new Date(slot.startUtc), updatedAt: new Date() })
       .where(eq(schema.booking.id, booking.id))
-      .returning();
+      .returning());
     next = updated[0]!;
   } catch (err) {
     if (isUniqueViolation(err)) {
@@ -394,6 +499,7 @@ export async function rescheduleForConversation(input: {
         input.organizationId,
         and(
           eq(schema.booking.contactId, conv.contactId),
+          eq(schema.booking.conversationId, input.conversationId),
           eq(schema.booking.kind, "session"),
           eq(schema.booking.status, "agendada"),
           gte(schema.booking.scheduledAt, now)
@@ -517,10 +623,19 @@ async function deliverMeeting(
   const connectorId = (booking.connector ?? settings.connector) as ConnectorId;
 
   try {
+    const calendarId =
+      connectorId === "google" && booking.resourceId !== null
+        ? (
+            await resolveAgendaResource(booking.organizationId, booking.resourceId, {
+              requireActive: false,
+            })
+          ).calendarId
+        : undefined;
     const conn = await bindConnector(
       booking.organizationId,
       connectorId,
-      settings
+      settings,
+      calendarId ? { calendarId } : undefined
     );
 
     // Si la cita YA tiene reunión, esto es un reintento: se vuelve a leer, no
@@ -598,10 +713,19 @@ async function withConnector(
   if (booking.isTest || !booking.externalRef) return;
   const connectorId = (booking.connector ?? settings.connector) as ConnectorId;
   try {
+    const calendarId =
+      connectorId === "google" && booking.resourceId !== null
+        ? (
+            await resolveAgendaResource(booking.organizationId, booking.resourceId, {
+              requireActive: false,
+            })
+          ).calendarId
+        : undefined;
     const conn = await bindConnector(
       booking.organizationId,
       connectorId,
-      settings
+      settings,
+      calendarId ? { calendarId } : undefined
     );
     await run(conn, booking.externalRef);
   } catch (err) {
@@ -622,14 +746,17 @@ async function withConnector(
 async function refreshOffer(
   organizationId: string,
   conversationId: string | null | undefined,
-  opts: { now?: Date }
+  opts: { now?: Date; resourceId?: bigint | null; initialInterview?: boolean }
 ): Promise<OfferedSlot[]> {
   let fresh: AvailableSlot[] = [];
   try {
-    fresh = (await computeAvailability(organizationId, { now: opts.now })).slice(
-      0,
-      FRESH_ALTERNATIVES
-    );
+    fresh = (
+      await computeAvailability(organizationId, {
+        now: opts.now,
+        resourceId: opts.resourceId ?? undefined,
+        initialInterview: opts.initialInterview,
+      })
+    ).slice(0, FRESH_ALTERNATIVES);
   } catch (err) {
     console.warn(`[agenda] no pude calcular alternativas: ${err}`);
     return [];
@@ -637,9 +764,14 @@ async function refreshOffer(
   const offers: OfferedSlot[] = fresh.map((s) => ({
     startUtc: s.startUtc,
     label: s.label,
+    resourceId: opts.resourceId?.toString() ?? null,
+    initialInterview: opts.initialInterview ?? false,
   }));
   if (conversationId && offers.length > 0) {
-    await replaceOffers(organizationId, conversationId, offers).catch((err) => {
+    await replaceOffers(organizationId, conversationId, offers, {
+      resourceId: opts.resourceId ?? null,
+      initialInterview: opts.initialInterview ?? false,
+    }).catch((err) => {
       console.warn(`[agenda] no pude registrar la nueva oferta: ${err}`);
     });
   }
@@ -668,7 +800,8 @@ async function getOwnBooking(
 
 async function getContactName(
   organizationId: string,
-  contactId: string
+  contactId: string,
+  requireExisting = false
 ): Promise<string> {
   const db = getDb();
   const rows = await db
@@ -682,6 +815,9 @@ async function getContactName(
       )
     )
     .limit(1);
+  if (requireExisting && !rows[0]) {
+    throw new BookingError("not_found", "Contacto no encontrado");
+  }
   return rows[0]?.name ?? "";
 }
 
@@ -767,16 +903,30 @@ export async function hasActiveBooking(
   return rows.length > 0;
 }
 
+/**
+ * Solo la sentencia SQL, antes de llamar al proveedor externo, puede repetirse
+ * tras el rollback automático de PostgreSQL. Nunca repetir ante desconexión
+ * ambigua: el servidor podría haber confirmado la operación.
+ */
+async function retryDatabaseDeadlock<T>(command: () => Promise<T>): Promise<T> {
+  try { return await command(); }
+  catch (error) {
+    const e=error as {code?: unknown; cause?: {code?: unknown}} | null;
+    if (e?.code !== "40P01" && e?.cause?.code !== "40P01") throw error;
+    return await command();
+  }
+}
+
 /** 23505 = unique_violation de Postgres. */
 function isUniqueViolation(err: unknown): boolean {
   if (typeof err !== "object" || err === null) return false;
   const code = (err as { code?: unknown }).code;
-  if (code === "23505") return true;
+  if (code === "23505" || code === "23P01") return true;
   // Drizzle envuelve el error del driver: el código real viaja en `cause`.
   const cause = (err as { cause?: unknown }).cause;
   return (
     typeof cause === "object" &&
     cause !== null &&
-    (cause as { code?: unknown }).code === "23505"
+    ["23505", "23P01"].includes(String((cause as { code?: unknown }).code))
   );
 }

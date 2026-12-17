@@ -9,6 +9,7 @@ import {
   buildCandidateSlots,
   computeAvailability,
 } from "@/server/agenda/availability";
+import { parseResourceId } from "@/server/agenda/resources";
 import { getSettings } from "@/server/agenda/settings";
 import { armarHuecos, daysWithAgenda } from "@/server/agenda/spread";
 import { replaceOffers } from "@/server/agenda/offers";
@@ -81,7 +82,11 @@ export async function GET(req: Request) {
 
   const db = getDb();
   const rows = await db
-    .select({ id: schema.conversation.id })
+    .select({
+      id: schema.conversation.id,
+      agendaResourceId: schema.conversation.agendaResourceId,
+      agendaInitialInterview: schema.conversation.agendaInitialInterview,
+    })
     .from(schema.conversation)
     .where(
       scoped(
@@ -93,6 +98,24 @@ export async function GET(req: Request) {
     .limit(1);
   if (!rows[0]) return apiError(404, "not_found", "Conversación no encontrada");
 
+  let resourceId: bigint | null = rows[0].agendaResourceId ?? null;
+  const rawResourceId = url.searchParams.get("resourceId");
+  if (rawResourceId !== null && rawResourceId.trim() !== "") {
+    try {
+      const requestedResourceId = parseResourceId(rawResourceId);
+      if (resourceId !== null && requestedResourceId !== null && resourceId !== requestedResourceId) {
+        return apiError(409, "resource_mismatch", "El recurso no coincide con la conversación");
+      }
+      resourceId = requestedResourceId;
+    } catch {
+      return apiError(422, "invalid_body", "resourceId inválido");
+    }
+  }
+  const initialInterview =
+    rows[0].agendaInitialInterview ||
+    url.searchParams.get("initialInterview") === "1" ||
+    url.searchParams.get("initialInterview") === "true";
+
   const limit = clamp(url.searchParams.get("limit"), LIMITS.limit);
   const perDay = clamp(url.searchParams.get("perDay"), LIMITS.perDay);
   const days = clamp(url.searchParams.get("days"), LIMITS.days);
@@ -100,16 +123,44 @@ export async function GET(req: Request) {
   const settings = await getSettings(organizationId);
   const now = new Date();
   const hoy = todayInTz(now, settings.timezone);
+  const minDay = initialInterview ? addDaysISO(hoy, 7) : hoy;
   // Un día fuera de lo agendable ni se calcula: no hay nada que buscar.
   const dentro =
-    !date || (date >= hoy && date <= addDaysISO(hoy, settings.maxDaysAhead));
-  const todos = dentro
-    ? await computeAvailability(organizationId, {
+    !date || (date >= minDay && date <= addDaysISO(hoy, settings.maxDaysAhead));
+  let todos: Awaited<ReturnType<typeof computeAvailability>> = [];
+  if (dentro) {
+    try {
+      const rangeEnd = addDaysISO(
+        hoy,
+        Math.min(settings.maxDaysAhead, (initialInterview ? 7 : 0) + Math.max(days * 3, 14))
+      );
+      todos = await computeAvailability(organizationId, {
         settings,
         now,
-        ...(date ? { fromISO: date, toISO: date } : {}),
-      })
-    : [];
+        resourceId: resourceId ?? undefined,
+        initialInterview,
+        ...(date
+          ? { fromISO: date, toISO: date }
+          : initialInterview
+            ? { fromISO: minDay, toISO: rangeEnd >= minDay ? rangeEnd : minDay }
+            : {}),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "";
+      if (
+        msg === "AGENDA_EXTERNAL_AVAILABILITY_UNAVAILABLE" ||
+        msg === "AGENDA_RESOURCE_UNAVAILABLE" ||
+        msg === "AGENDA_RESOURCE_REQUIRED"
+      ) {
+        return apiError(
+          503,
+          "availability_unknown",
+          "No pudimos verificar la disponibilidad externa del calendario"
+        );
+      }
+      throw err;
+    }
+  }
   const { slots, query } = armarHuecos({
     todos,
     timezone: settings.timezone,
@@ -131,7 +182,13 @@ export async function GET(req: Request) {
     await replaceOffers(
       organizationId,
       conversationId,
-      slots.map((s) => ({ startUtc: s.startUtc, label: s.label }))
+      slots.map((s) => ({
+        startUtc: s.startUtc,
+        label: s.label,
+        resourceId: resourceId?.toString() ?? null,
+        initialInterview,
+      })),
+      { resourceId, initialInterview }
     );
   }
 
@@ -144,6 +201,8 @@ export async function GET(req: Request) {
       dayLabel: s.dayLabel,
       time: s.time,
     })),
+    resourceId: resourceId?.toString() ?? null,
+    initialInterview,
     // Los días que NO están aquí no tienen agenda HASTA `query.coveredUntil`:
     // lo posterior no se revisó, y de cada día se ven hasta `query.perDay`
     // horas. Para un día concreto, se pregunta con `date`.
